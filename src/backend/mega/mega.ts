@@ -127,7 +127,7 @@ export async function getClient(env, forceRefresh = false) {
     protocol: "https", // Utiliser HTTPS sécurisé
     host: "g.api.mega.co.nz", // Serveur MEGA standard
     port: 443, // Port HTTPS standard
-  });
+  } as any);
 
   await withTimeout(storage.ready, 15000, "Mega login timed out"); // Timeout augmenté pour éviter les échecs de connexion
 

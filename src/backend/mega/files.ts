@@ -408,7 +408,7 @@ export async function FilesFunction(env, path, method, body) {
           }
 
           // Convert file to ArrayBuffer then Buffer
-          const arrayBuffer = await file.arrayBuffer();
+          const arrayBuffer = await (file as File).arrayBuffer();
           const fileData = Buffer.from(arrayBuffer);
 
           return await writeFile(env, relativePath, null, null, fileData);
