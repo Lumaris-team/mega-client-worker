@@ -21,8 +21,9 @@ function getRandomUserAgent() {
   return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
 }
 
-// Credentials may be plain secrets/vars (string) or Secrets Store bindings
-// ({ get() }). Both are supported.
+// Credentials are plain worker secrets set with `wrangler secret put`
+// (MEGA_EMAIL / MEGA_PASSWORD). Secrets Store bindings ({ get() }) are
+// still tolerated for backward compatibility.
 async function resolveSecret(value) {
   if (value && typeof value.get === "function") {
     return await value.get();
