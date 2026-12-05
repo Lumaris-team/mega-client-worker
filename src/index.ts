@@ -30,8 +30,9 @@ import { getClient } from "./backend/mega/mega.js";
 //   POST   /state/<path>             same as PUT
 //   GET    /stats?path=files         storage usage of a lumaris/ folder
 //
-// Credentials: MEGA_EMAIL / MEGA_PASSWORD must be set on this worker
-// (plain secret/var or Secrets Store binding — both supported).
+// Credentials: MEGA_EMAIL / MEGA_PASSWORD are plain worker secrets set via
+// `wrangler secret put` — intentionally absent from wrangler.jsonc so
+// update-client-account neither injects nor looks them up.
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
