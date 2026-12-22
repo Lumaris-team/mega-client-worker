@@ -1,7 +1,7 @@
 import { getClient, getFolderIfExists, getOrCreateFolder, megaGetLink, megaWrite, megaDelete, normalizePath } from "./mega.js";
 
 const FILES_ROOT = "files";
-const MAX_ITEMS = 5;
+
 
 // Initialize the folder architecture on first load
 export async function initializeFolderArchitecture(env) {
@@ -27,7 +27,7 @@ function getFileExtension(filename) {
 
 function formatDate(timestamp) {
   if (!timestamp) return "";
-  const date = new Date(timestamp);
+  const date = new Date(Number(timestamp) < 1e12 ? Number(timestamp) * 1000 : timestamp);
   return date.toLocaleDateString("fr-FR", {
     day: "2-digit",
     month: "2-digit",
@@ -41,44 +41,26 @@ async function listDirectory(env, relativePath = "") {
   const storage = await getClient(env);
   const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
 
-  try {
-    const folder = await getFolderIfExists(storage, fullPath);
-    if (!folder) {
-      return { files: [], folders: [], path: relativePath };
-    }
+  const folder = await getFolderIfExists(storage, fullPath);
+  const children = folder ? (await folder.children) || [] : [];
+  return directoryListing(children, relativePath);
+}
 
-    const children = await folder.filter(() => true);
-
-    const files = [];
-    const folders = [];
-    let count = 0;
-
-    for (const child of children) {
-      if (count >= MAX_ITEMS) break;
-
-      const item = {
-        name: child.name,
-        path: relativePath ? `${relativePath}/${child.name}` : child.name,
-        size: child.size || 0,
-        modified: child.timestamp ? formatDate(child.timestamp) : "",
-        extension: child.directory ? "" : getFileExtension(child.name)
-      };
-
-      if (child.directory) {
-        folders.push(item);
-      } else {
-        files.push(item);
-      }
-      count++;
-    }
-
-    folders.sort((a, b) => a.name.localeCompare(b.name));
-    files.sort((a, b) => a.name.localeCompare(b.name));
-
-    return { files, folders, path: relativePath, truncated: count >= MAX_ITEMS };
-  } catch (e) {
-    return { files: [], folders: [], path: relativePath };
+export function directoryListing(children, relativePath = "") {
+  const files = [];
+  const folders = [];
+  for (const child of children) {
+    const item = {
+      name: child.name,
+      path: relativePath ? `${relativePath}/${child.name}` : child.name,
+      size: child.size || 0,
+      modified: formatDate(child.timestamp),
+      extension: child.directory ? "" : getFileExtension(child.name),
+    };
+    (child.directory ? folders : files).push(item);
   }
+  for (const group of [folders, files]) group.sort((a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }));
+  return { files, folders, path: relativePath, truncated: false };
 }
 
 // Returns a PUBLIC MEGA download URL — the file content is never loaded
@@ -140,12 +122,17 @@ function makeUploadStream(folder, fileName, size, fileSizeMB) {
 }
 
 async function waitUploadComplete(uploadStream, timeoutMs) {
-  return await Promise.race([
-    uploadStream.complete,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`Upload timeout after ${timeoutMs / 1000 / 60} minutes`)), timeoutMs)
-    )
-  ]);
+  let timer;
+  try {
+    return await Promise.race([
+      uploadStream.complete,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("MEGA upload timed out")), timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Stream a remote URL into MEGA (used for "import from URL" uploads)
@@ -318,7 +305,7 @@ async function writeFile(env, relativePath, content = null, url = null, fileData
   let actualContent = content;
   if (typeof content === 'string' && content.startsWith('data:')) {
     const base64Data = content.split(',')[1];
-    actualContent = Buffer.from(base64Data, 'base64').toString('utf8');
+    return uploadFromBuffer(env, relativePath, Buffer.from(base64Data, 'base64'), storage);
   }
 
   const result = await megaWrite(env, fullPath, actualContent, storage);
