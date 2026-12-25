@@ -96,8 +96,12 @@ export default {
       }
 
       const result = await FilesFunction(env, path, method, body);
-      return Response.json(result, { headers: JSON_HEADERS });
+      const status = "success" in result && result.success === false && "error" in result && result.error === "File not found" ? 404 : 200;
+      return Response.json(result, { status, headers: JSON_HEADERS });
     } catch (e) {
+      if (e instanceof URIError || (e instanceof Error && e.message === "Invalid file path")) {
+        return Response.json({ error: "invalid_path" }, { status: 400, headers: JSON_HEADERS });
+      }
       console.error("MEGA request failed");
       return Response.json(
         { error: "service_unavailable" },
