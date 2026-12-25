@@ -1,21 +1,25 @@
-import { getClient, getFolderIfExists, getOrCreateFolder, megaGetLink, megaWrite, megaDelete, normalizePath } from "./mega.js";
+import { megaFindFile, getClient, getFolderIfExists, getOrCreateFolder, megaGetLink, megaWrite, megaDelete, normalizePath } from "./mega.js";
 
 const FILES_ROOT = "files";
+
+function filePath(path:string) {
+  if (typeof path !== "string" || path.split("/").some(part => !part.trim() || [".",".."].includes(part.trim()) || /[\\\u0000-\u001f]/.test(part)))
+    throw new Error("Invalid file path");
+  return normalizePath(FILES_ROOT + "/" + path);
+}
 
 
 // Initialize the folder architecture on first load
 export async function initializeFolderArchitecture(env) {
   try {
     const storage = await getClient(env);
-    console.log('Initializing folder architecture...');
 
     // Create the root "files" folder if it doesn't exist
     await getOrCreateFolder(storage, FILES_ROOT);
 
-    console.log('Folder architecture initialized successfully');
     return { success: true };
   } catch (error) {
-    console.error('Error initializing folder architecture:', error);
+    console.error("File operation failed");
     throw error;
   }
 }
@@ -39,7 +43,7 @@ function formatDate(timestamp) {
 
 async function listDirectory(env, relativePath = "") {
   const storage = await getClient(env);
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = relativePath === "" ? FILES_ROOT : filePath(relativePath);
 
   const folder = await getFolderIfExists(storage, fullPath);
   const children = folder ? (await folder.children) || [] : [];
@@ -52,6 +56,8 @@ export function directoryListing(children, relativePath = "") {
   for (const child of children) {
     const item = {
       name: child.name,
+      nodeId: child.nodeId,
+      timestamp: child.timestamp,
       path: relativePath ? `${relativePath}/${child.name}` : child.name,
       size: child.size || 0,
       modified: formatDate(child.timestamp),
@@ -108,7 +114,6 @@ function makeUploadStream(folder, fileName, size, fileSizeMB) {
     chunkSizeIncrement,
     maxChunkSize,
     handleRetries: (tries, error, cb) => {
-      console.log(`MEGA upload retry ${tries}/12, error:`, error.message);
       if (tries > 12) {
         cb(error);
       } else {
@@ -137,10 +142,9 @@ async function waitUploadComplete(uploadStream, timeoutMs) {
 
 // Stream a remote URL into MEGA (used for "import from URL" uploads)
 async function uploadFromURL(env, relativePath, url, storage = null) {
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = filePath(relativePath);
   const storageInstance = storage || await getClient(env);
 
-  console.log(`uploadFromURL called: path=${fullPath}, url=${url}`);
 
   const segments = fullPath.split("/").filter(Boolean);
   if (segments.length > 1) {
@@ -208,14 +212,12 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
 
       if (fileSizeMB > 10 && Date.now() - lastProgressLog > 10000) {
         const progress = fileSize > 0 ? ((totalBytesRead / fileSize) * 100).toFixed(1) : 'unknown';
-        console.log(`Download/upload progress: ${progress}% (${(totalBytesRead / 1024 / 1024).toFixed(2)} MB / ${(fileSize / 1024 / 1024).toFixed(2)} MB)`);
         lastProgressLog = Date.now();
       }
     }
 
     const file = await waitUploadComplete(uploadStream, timeoutMs);
 
-    console.log(`Successfully uploaded file from URL: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`);
 
     return {
       name: file.name,
@@ -224,17 +226,16 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
       downloadId: file.downloadId
     };
   } catch (error) {
-    console.error(`MEGA streaming upload error:`, error);
+    console.error("File operation failed");
     throw error;
   }
 }
 
 // Upload a buffer already in memory (FormData / small content)
 async function uploadFromBuffer(env, relativePath, fileData, storage = null) {
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = filePath(relativePath);
   const storageInstance = storage || await getClient(env);
 
-  console.log(`uploadFromBuffer called: path=${fullPath}, size=${fileData.length} bytes (${(fileData.length / 1024 / 1024).toFixed(2)} MB)`);
 
   const segments = fullPath.split("/").filter(Boolean);
   if (segments.length > 1) {
@@ -270,7 +271,6 @@ async function uploadFromBuffer(env, relativePath, fileData, storage = null) {
 
     const file = await waitUploadComplete(uploadStream, timeoutMs);
 
-    console.log(`Successfully uploaded file from buffer: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`);
 
     return {
       name: file.name,
@@ -279,13 +279,13 @@ async function uploadFromBuffer(env, relativePath, fileData, storage = null) {
       downloadId: file.downloadId
     };
   } catch (error) {
-    console.error(`MEGA buffer upload error:`, error);
+    console.error("File operation failed");
     throw error;
   }
 }
 
 async function writeFile(env, relativePath, content = null, url = null, fileData = null) {
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = filePath(relativePath);
   const storage = await getClient(env);
 
   // If file data is provided (FormData upload), stream to MEGA
@@ -299,7 +299,6 @@ async function writeFile(env, relativePath, content = null, url = null, fileData
   }
 
   // Otherwise, use traditional content upload
-  console.log(`writeFile called: path=${fullPath}, content length=${typeof content === 'string' ? content.length : 'unknown'}`);
 
   // Decode base64 content if it's a data URL
   let actualContent = content;
@@ -313,10 +312,10 @@ async function writeFile(env, relativePath, content = null, url = null, fileData
 }
 
 async function deleteFile(env, relativePath) {
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = filePath(relativePath);
 
   try {
-    await megaDelete(env, fullPath);
+    if (!(await megaDelete(env, fullPath)).deleted) throw new Error("File not found");
     return { success: true };
   } catch (e) {
     return { success: false, error: "File not found" };
@@ -324,10 +323,9 @@ async function deleteFile(env, relativePath) {
 }
 
 async function renameItem(env, oldPath, newName) {
-  const fullPath = normalizePath(`${FILES_ROOT}/${oldPath}`);
+  const fullPath = filePath(oldPath);
   const storage = await getClient(env);
 
-  console.log(`renameItem called: oldPath=${fullPath}, newName=${newName}`);
 
   const segments = fullPath.split("/").filter(Boolean);
   const oldName = segments.at(-1);
@@ -349,15 +347,16 @@ async function renameItem(env, oldPath, newName) {
   }
 
   // Rename the item
+  if (newName.includes("/") || children.some(child=>child !== item && child.name === newName)) throw new Error("Invalid name");
+  filePath(newName);
   await item.rename(newName);
 
-  console.log(`Successfully renamed item from ${oldName} to ${newName}`);
   return { success: true };
 }
 
 async function createFolder(env, relativePath) {
   const storage = await getClient(env);
-  const fullPath = normalizePath(`${FILES_ROOT}/${relativePath}`);
+  const fullPath = filePath(relativePath);
 
   await getOrCreateFolder(storage, fullPath);
   return { success: true };
@@ -437,4 +436,26 @@ export async function FilesFunction(env, path, method, body) {
     default:
       throw new Error("Method not allowed");
   }
+}
+
+// Stream the authenticated file itself. A public mega.nz link points to a
+// web page and cannot be used as a File Provider document.
+export async function fileContent(env, relativePath: string, storage = null) {
+  if (!relativePath || relativePath.split("/").some(part => !part || part === "." || part === "..")) {
+    return new Response(null,{status:400});
+  }
+  const file = await megaFindFile(env, filePath(relativePath), storage);
+  if (!file) return new Response(null,{status:404});
+  const headers = {"Content-Type":"application/octet-stream","Cache-Control":"private, no-store","Content-Disposition":"attachment"};
+  if (file.size === 0) return new Response(new Uint8Array(), {headers});
+  const stream = file.download({forceHttps:true, maxConnections:1});
+  const source = stream[Symbol.asyncIterator]();
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      const part = await source.next();
+      if (part.done) controller.close();
+      else controller.enqueue(new Uint8Array(part.value));
+    },
+    cancel() { stream.destroy(); }
+  }), {headers});
 }
