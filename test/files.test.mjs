@@ -13,3 +13,17 @@ test('a folder includes every direct child in natural order without fetching sub
   assert.equal(listing.files[1].path,'École/Cours 2.pdf');
   assert.match(listing.files[1].modified,/2026|2025/);
 });
+
+test('private content preserves bytes across chunks, nested paths and empty files',async()=>{
+  const {Readable}=await import('node:stream');
+  const {fileContent}=await import('../src/backend/mega/files.ts');
+  const storage={root:{navigate(path){
+    assert.equal(path,'lumaris/files/files/Été.pdf');
+    return {size:4,download(){return Readable.from([Buffer.from([0,1]),Buffer.from([250,255])]);}};
+  }}};
+  const res=await fileContent({},'files/Été.pdf',storage);
+  assert.equal(res.headers.get('content-disposition'),'attachment');
+  assert.deepEqual([...new Uint8Array(await res.arrayBuffer())],[0,1,250,255]);
+  assert.equal((await fileContent({},'../invalid',storage)).status,400);
+  assert.equal((await fileContent({},'empty',{root:{navigate:()=>({size:0})}})).status,200);
+});

@@ -407,7 +407,7 @@ export async function megaDelete(env, path) {
     await withDelay(); // Rate limiting
     const storage = await getClient(env);
 
-    const segments = fullPath.split("/").filter(Boolean);
+    const segments = normalizePath(path).split("/").filter(Boolean);
     const fileName = segments.at(-1);
     const folderPath = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
 
@@ -424,8 +424,10 @@ export async function megaDelete(env, path) {
       `Children loading timeout for ${fullPath}`
     );
 
-    const existing = children.find(child => child.name === fileName && !child.directory);
-    if (!existing) return { deleted: false };
+    const matches = children.filter(child => child.name === fileName);
+    if (matches.length !== 1) return { deleted:false };
+    const existing = matches[0];
+    if (existing.directory && (await existing.children)?.length !== 0) return { deleted:false };
     await existing.delete();
     return { deleted: true };
   }, 1, 5000, 100);
@@ -444,7 +446,7 @@ export async function megaFindFile(env, path, storage = null) {
     // fallback below
   }
 
-  const segments = fullPath.split("/").filter(Boolean);
+  const segments = normalizePath(path).split("/").filter(Boolean);
   const fileName = segments.at(-1);
   const folderPath = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
 

@@ -41,7 +41,7 @@ export async function StatsFunction(env, url) {
       if (info?.spaceTotal > 0) capacityGB = info.spaceTotal / 1024 / 1024 / 1024;
       accountBytes = info?.spaceUsed || 0;
     } catch (e) {
-      console.warn("getAccountInfo failed, falling back to 20GB:", e?.message);
+      console.warn("getAccountInfo failed, falling back to 20GB");
     }
 
     const bytes = await getFolderSize(storage, requested);
@@ -55,7 +55,7 @@ export async function StatsFunction(env, url) {
       ]
     };
   } catch (error) {
-    console.error(`Error calculating size for ${requested}:`, error);
+    console.error("Error calculating size");
     return {
       totalBytes: 0,
       capacityGB: 20,
