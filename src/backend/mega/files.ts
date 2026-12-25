@@ -72,11 +72,15 @@ export function directoryListing(children, relativePath = "") {
 // Returns a PUBLIC MEGA download URL — the file content is never loaded
 // inside this worker (CPU limits). The client downloads directly from MEGA.
 async function readFile(env, relativePath) {
+  const fullPath = filePath(relativePath);
   try {
-    const fileInfo = await megaGetLink(env, `${FILES_ROOT}/${relativePath}`);
+    const fileInfo = await megaGetLink(env, fullPath);
     return { success: true, url: fileInfo.url, name: fileInfo.name, size: fileInfo.size };
   } catch (e) {
-    return { success: false, error: "File not found" };
+    if (String(e?.message || "").toLowerCase().includes("file not found")) {
+      return { success: false, error: "File not found" };
+    }
+    throw e;
   }
 }
 
@@ -308,18 +312,20 @@ async function writeFile(env, relativePath, content = null, url = null, fileData
   }
 
   const result = await megaWrite(env, fullPath, actualContent, storage);
-  return { success: true, url: result.url, name: result.name, size: result.size };
+  return {
+    success: true,
+    name: result.name,
+    size: result.size,
+    nodeId: result.nodeId,
+    downloadId: result.downloadId
+  };
 }
 
 async function deleteFile(env, relativePath) {
   const fullPath = filePath(relativePath);
-
-  try {
-    if (!(await megaDelete(env, fullPath)).deleted) throw new Error("File not found");
-    return { success: true };
-  } catch (e) {
-    return { success: false, error: "File not found" };
-  }
+  const { deleted } = await megaDelete(env, fullPath);
+  if (!deleted) return { success: false, error: "File not found" };
+  return { success: true };
 }
 
 async function renameItem(env, oldPath, newName) {
@@ -441,10 +447,13 @@ export async function FilesFunction(env, path, method, body) {
 // Stream the authenticated file itself. A public mega.nz link points to a
 // web page and cannot be used as a File Provider document.
 export async function fileContent(env, relativePath: string, storage = null) {
-  if (!relativePath || relativePath.split("/").some(part => !part || part === "." || part === "..")) {
-    return new Response(null,{status:400});
+  let fullPath;
+  try {
+    fullPath = filePath(relativePath);
+  } catch {
+    return new Response(null, { status: 400 });
   }
-  const file = await megaFindFile(env, filePath(relativePath), storage);
+  const file = await megaFindFile(env, fullPath, storage);
   if (!file) return new Response(null,{status:404});
   const headers = {"Content-Type":"application/octet-stream","Cache-Control":"private, no-store","Content-Disposition":"attachment"};
   if (file.size === 0) return new Response(new Uint8Array(), {headers});

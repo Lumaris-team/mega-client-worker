@@ -25,5 +25,18 @@ test('private content preserves bytes across chunks, nested paths and empty file
   assert.equal(res.headers.get('content-disposition'),'attachment');
   assert.deepEqual([...new Uint8Array(await res.arrayBuffer())],[0,1,250,255]);
   assert.equal((await fileContent({},'../invalid',storage)).status,400);
+  assert.equal((await fileContent({},'',storage)).status,400);
+  assert.equal((await fileContent({},' ',storage)).status,400);
+  assert.equal((await fileContent({},'a\\b',storage)).status,400);
+  assert.equal((await fileContent({},'a/\u0000b',storage)).status,400);
   assert.equal((await fileContent({},'empty',{root:{navigate:()=>({size:0})}})).status,200);
+});
+
+test('read rejects invalid and traversal paths with 400 before touching MEGA',async()=>{
+  const {default: worker} = await import('../src/index.ts');
+  for (const rawPath of ['read/..%2Fsecret','read/a%5Cb','read/%E0%A4%A','content/%E0%A4%A']) {
+    const res = await worker.fetch(new Request(`https://mega.internal/${rawPath}`),{});
+    assert.equal(res.status,400,rawPath);
+    assert.deepEqual(await res.json(),{error:'invalid_path'});
+  }
 });
