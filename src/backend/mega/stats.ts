@@ -1,4 +1,5 @@
 import { getClient, getFolderIfExists } from "./mega.js";
+import { logWarn, logError, errMsg } from "../../log.js";
 
 const FILES_ROOT = "files";
 
@@ -41,7 +42,7 @@ export async function StatsFunction(env, url) {
       if (info?.spaceTotal > 0) capacityGB = info.spaceTotal / 1024 / 1024 / 1024;
       accountBytes = info?.spaceUsed || 0;
     } catch (e) {
-      console.warn("getAccountInfo failed, falling back to 20GB");
+      logWarn("mega.stats.account_info_failed", { error: errMsg(e) });
     }
 
     const bytes = await getFolderSize(storage, requested);
@@ -55,7 +56,7 @@ export async function StatsFunction(env, url) {
       ]
     };
   } catch (error) {
-    console.error("Error calculating size");
+    logError("mega.stats.size_failed", { path: requested, error: errMsg(error) });
     return {
       totalBytes: 0,
       capacityGB: 20,

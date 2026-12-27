@@ -1,4 +1,5 @@
 import { megaFindFile, getClient, getFolderIfExists, getOrCreateFolder, megaGetLink, megaWrite, megaDelete, normalizePath } from "./mega.js";
+import { logError, errMsg } from "../../log.js";
 
 const FILES_ROOT = "files";
 
@@ -19,7 +20,7 @@ export async function initializeFolderArchitecture(env) {
 
     return { success: true };
   } catch (error) {
-    console.error("File operation failed");
+    logError("mega.files.init_failed", { error: errMsg(error) });
     throw error;
   }
 }
@@ -230,7 +231,7 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
       downloadId: file.downloadId
     };
   } catch (error) {
-    console.error("File operation failed");
+    logError("mega.files.upload_url_failed", { path: relativePath, error: errMsg(error) });
     throw error;
   }
 }
@@ -283,7 +284,7 @@ async function uploadFromBuffer(env, relativePath, fileData, storage = null) {
       downloadId: file.downloadId
     };
   } catch (error) {
-    console.error("File operation failed");
+    logError("mega.files.upload_buffer_failed", { path: relativePath, error: errMsg(error) });
     throw error;
   }
 }

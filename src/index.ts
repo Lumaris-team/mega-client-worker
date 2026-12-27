@@ -2,6 +2,7 @@ import { fileContent, FilesFunction, initializeFolderArchitecture } from "./back
 import { StateFunction } from "./backend/mega/state.js";
 import { StatsFunction } from "./backend/mega/stats.js";
 import { getClient } from "./backend/mega/mega.js";
+import { logInfo, logError, errMsg } from "./log.js";
 
 // mega-client-worker — internal MEGA storage API.
 //
@@ -35,10 +36,8 @@ import { getClient } from "./backend/mega/mega.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
-export default {
-  async fetch(request, env) {
+async function handle(request, env) {
     const url = new URL(request.url);
-    if (url.origin !== "https://mega.internal") return new Response(null, {status:404});
     const path = url.pathname.replace(/^\/+/, "");
     const method = request.method;
 
@@ -102,11 +101,30 @@ export default {
       if (e instanceof URIError || (e instanceof Error && e.message === "Invalid file path")) {
         return Response.json({ error: "invalid_path" }, { status: 400, headers: JSON_HEADERS });
       }
-      console.error("MEGA request failed");
+      logError("mega.request.error", { path, method, error: errMsg(e) });
       return Response.json(
         { error: "service_unavailable" },
         { status: 500, headers: JSON_HEADERS }
       );
     }
-  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.origin !== "https://mega.internal") return new Response(null, {status:404});
+    const t0 = Date.now();
+    const path = url.pathname.replace(/^\/+/, "");
+    try {
+      const res = await handle(request, env);
+      logInfo("http.request", { method: request.method, path, status: res.status, ms: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      logError("http.request.failed", { method: request.method, path, error: errMsg(e), ms: Date.now() - t0 });
+      return Response.json(
+        { error: "service_unavailable" },
+        { status: 500, headers: JSON_HEADERS }
+      );
+    }
+  },
 };
