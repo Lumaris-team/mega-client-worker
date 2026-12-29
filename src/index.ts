@@ -1,4 +1,4 @@
-import { fileContent, FilesFunction, initializeFolderArchitecture } from "./backend/mega/files.js";
+import { fileContent, FilesFunction, initializeFolderArchitecture, uploadFileStream } from "./backend/mega/files.js";
 import { StateFunction } from "./backend/mega/state.js";
 import { StatsFunction } from "./backend/mega/stats.js";
 import { getClient } from "./backend/mega/mega.js";
@@ -21,7 +21,8 @@ import { logInfo, logError, errMsg } from "./log.js";
 //   POST   /init                     ensure the lumaris/files folder tree
 //   GET    /list/<path>              list a directory
 //   GET    /read/<path>              public download URL for a file
-//   POST   /upload                   { relativePath, content|url } or multipart FormData
+//   POST   /upload                   { relativePath, content|url } or multipart FormData (legacy)
+//   POST   /upload-stream?path=...   raw octet stream + X-File-Size (bounded and streamed)
 //   POST   /folder                   { relativePath }
 //   POST   /rename                   { oldPath, newName }
 //   DELETE /delete/<path>            delete a file
@@ -73,6 +74,30 @@ async function handle(request, env) {
           }
         }
         const result = await StateFunction(env, statePath, method, body);
+        return Response.json(result, { headers: JSON_HEADERS });
+      }
+
+      // Raw uploads are relayed as a byte stream. Avoid FormData parsing and
+      // arrayBuffer() copies, which can consume the Worker CPU budget.
+      if (path === "upload-stream" && method === "POST") {
+        const contentType = (request.headers.get("content-type") || "").toLowerCase();
+        if (contentType !== "application/octet-stream") {
+          return Response.json({ error: "invalid_upload_type" }, { status: 415, headers: JSON_HEADERS });
+        }
+        const relativePath = url.searchParams.get("path") || "";
+        const rawSize = request.headers.get("x-file-size");
+        const declaredSize = rawSize === null ? NaN : Number(rawSize);
+        if (!relativePath || !Number.isSafeInteger(declaredSize) || declaredSize < 0) {
+          return Response.json({ error: "invalid_upload" }, { status: 400, headers: JSON_HEADERS });
+        }
+        if (declaredSize > 64 * 1024 * 1024) {
+          return Response.json({ error: "file_too_large" }, { status: 413, headers: JSON_HEADERS });
+        }
+        const contentLength = request.headers.get("content-length");
+        if (contentLength && Number(contentLength) !== declaredSize) {
+          return Response.json({ error: "invalid_upload_size" }, { status: 400, headers: JSON_HEADERS });
+        }
+        const result = await uploadFileStream(env, relativePath, request.body, declaredSize);
         return Response.json(result, { headers: JSON_HEADERS });
       }
 

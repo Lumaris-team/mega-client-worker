@@ -28,7 +28,8 @@ prefix). JSON in/out.
 | POST | `/init` | Ensure the `lumaris/files` folder tree exists |
 | GET | `/` or `/list/<path>` | List a directory (folders + files, max 5 items) |
 | GET | `/read/<path>` | `{ url, name, size }` — **public download URL**, no content loaded |
-| POST | `/upload` | `{ relativePath, content }` or `{ relativePath, url }` (streams remote → MEGA), or `multipart/form-data` with `file` + `relativePath` |
+| POST | `/upload` | `{ relativePath, content }` or `{ relativePath, url, size? }` (streams remote → MEGA; exact size from `size` or `Content-Length` required), or legacy `multipart/form-data` with `file` + `relativePath` |
+| POST | `/upload-stream?path=…` | Raw `application/octet-stream` body with exact `X-File-Size`; streamed to MEGA, max 64 MiB |
 | POST | `/folder` | `{ relativePath }` — create folder |
 | POST | `/rename` | `{ oldPath, newName }` |
 | DELETE | `/delete/<path>` | Delete a file |

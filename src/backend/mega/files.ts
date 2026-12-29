@@ -2,6 +2,7 @@ import { megaFindFile, getClient, getFolderIfExists, getOrCreateFolder, megaGetL
 import { logError, errMsg } from "../../log.js";
 
 const FILES_ROOT = "files";
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 function filePath(path:string) {
   if (typeof path !== "string" || path.split("/").some(part => !part.trim() || [".",".."].includes(part.trim()) || /[\\\u0000-\u001f]/.test(part)))
@@ -145,10 +146,19 @@ async function waitUploadComplete(uploadStream, timeoutMs) {
   }
 }
 
-// Stream a remote URL into MEGA (used for "import from URL" uploads)
-async function uploadFromURL(env, relativePath, url, storage = null) {
+// Stream a remote download URL into MEGA (used for "import from URL" uploads).
+// MEGA needs the exact size before it creates an upload slot, so unknown-size
+// responses must provide `size`; buffering an entire remote file here defeats
+// streaming and can exceed the Worker's CPU and memory budgets.
+async function uploadFromURL(env, relativePath, url, storage = null, declaredSize = null) {
   const fullPath = filePath(relativePath);
   const storageInstance = storage || await getClient(env);
+
+  let sourceURL;
+  try { sourceURL = new URL(String(url)); } catch { throw new Error("Invalid remote URL"); }
+  if (!["http:", "https:"].includes(sourceURL.protocol) || sourceURL.username || sourceURL.password) {
+    throw new Error("Invalid remote URL");
+  }
 
 
   const segments = fullPath.split("/").filter(Boolean);
@@ -161,40 +171,51 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
   const folderPath = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
   const folder = folderPath ? await getOrCreateFolder(storageInstance, folderPath) : storageInstance.root;
 
-  const response = await fetch(url, { redirect: 'follow' });
+  let fileSize = null;
+  if (declaredSize !== null && declaredSize !== undefined && declaredSize !== "") {
+    const parsed = Number(declaredSize);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error("Invalid remote file size");
+    fileSize = parsed;
+  } else {
+    // HEAD is only a size probe; some providers reject it, so the GET headers
+    // below remain the fallback.
+    try {
+      const head = await fetch(sourceURL, { method: "HEAD", redirect: "follow" });
+      const value = head.headers.get("content-length");
+      const parsed = value === null ? NaN : Number(value);
+      if (head.ok && Number.isSafeInteger(parsed) && parsed >= 0) fileSize = parsed;
+      try { await head.body?.cancel(); } catch { /* no response body expected */ }
+    } catch { /* GET may still provide an exact Content-Length */ }
+  }
+
+  const response = await fetch(sourceURL, { redirect: 'follow' });
   if (!response.ok) {
     throw new Error(`Failed to download from URL: ${response.status}`);
   }
-
-  let fileSize = parseInt(response.headers.get('content-length')) || 0;
-
-  // Chunked responses carry no content-length — MEGA needs the exact size
-  // upfront, so buffer the body instead (bounded to stay within Worker memory).
-  if (!fileSize) {
-    const MAX_BUFFERED = 64 * 1024 * 1024;
-    const chunks = [];
-    let total = 0;
-    const reader0 = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader0.read();
-      if (done) break;
-      total += value.length;
-      if (total > MAX_BUFFERED) throw new Error("Remote file too large to import without a known size");
-      chunks.push(value);
-    }
-    const merged = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { merged.set(c, off); off += c.length; }
-    return await uploadFromBuffer(env, relativePath, Buffer.from(merged), storage);
+  const contentLength = response.headers.get("content-length");
+  const responseSize = contentLength === null ? NaN : Number(contentLength);
+  if (fileSize === null && Number.isSafeInteger(responseSize) && responseSize >= 0) fileSize = responseSize;
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0) {
+    try { await response.body?.cancel(); } catch { /* source can already be closed */ }
+    throw new Error("Remote file size is unavailable; provide an exact size to stream this URL");
   }
+  if (fileSize > MAX_UPLOAD_BYTES) {
+    try { await response.body?.cancel(); } catch { /* source can already be closed */ }
+    throw new Error("Remote file exceeds the 64 MiB upload limit");
+  }
+  if (Number.isSafeInteger(responseSize) && responseSize !== fileSize) {
+    try { await response.body?.cancel(); } catch { /* source can already be closed */ }
+    throw new Error("Remote file size does not match the declared size");
+  }
+  if (!response.body) throw new Error("Remote file response has no body");
 
   const fileSizeMB = fileSize / 1024 / 1024;
 
-  const { uploadStream, initialChunkSize, timeoutMs } = makeUploadStream(folder, fileName, fileSize, fileSizeMB);
+  const { uploadStream, timeoutMs } = makeUploadStream(folder, fileName, fileSize, fileSizeMB);
+  void uploadStream.complete.catch(() => {});
 
   const reader = response.body.getReader();
   let totalBytesRead = 0;
-  let lastProgressLog = Date.now();
 
   try {
     while (true) {
@@ -203,6 +224,10 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
       if (done) {
         uploadStream.end();
         break;
+      }
+
+      if (totalBytesRead + value.length > fileSize) {
+        throw new Error("Remote response exceeds its declared size");
       }
 
       const canContinueWriting = uploadStream.write(Buffer.from(value));
@@ -214,12 +239,9 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
       }
 
       totalBytesRead += value.length;
-
-      if (fileSizeMB > 10 && Date.now() - lastProgressLog > 10000) {
-        const progress = fileSize > 0 ? ((totalBytesRead / fileSize) * 100).toFixed(1) : 'unknown';
-        lastProgressLog = Date.now();
-      }
     }
+
+    if (totalBytesRead !== fileSize) throw new Error("Remote response does not match its declared size");
 
     const file = await waitUploadComplete(uploadStream, timeoutMs);
 
@@ -231,8 +253,12 @@ async function uploadFromURL(env, relativePath, url, storage = null) {
       downloadId: file.downloadId
     };
   } catch (error) {
-    logError("mega.files.upload_url_failed", { path: relativePath, error: errMsg(error) });
+    try { await reader.cancel(); } catch { /* source can already be closed */ }
+    try { uploadStream.destroy(); } catch { /* stream can already be closed */ }
+    logError("mega.files.upload_url_failed", { bytes: totalBytesRead, error: errMsg(error) });
     throw error;
+  } finally {
+    try { reader.releaseLock(); } catch { /* reader can already be released */ }
   }
 }
 
@@ -289,7 +315,69 @@ async function uploadFromBuffer(env, relativePath, fileData, storage = null) {
   }
 }
 
-async function writeFile(env, relativePath, content = null, url = null, fileData = null) {
+// Stream a raw client upload without parsing multipart data or copying the
+// complete file into Worker memory. The declared byte count is required by
+// MEGA before it allocates an encrypted upload slot; the actual stream is
+// checked against it before the upload is finalized.
+export async function uploadFileStream(env, relativePath, readable, declaredSize, storage = null) {
+  const fileSize = Number(declaredSize);
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > MAX_UPLOAD_BYTES) {
+    throw new Error("Invalid upload size");
+  }
+  if (!readable || typeof readable.getReader !== "function") {
+    throw new Error("Upload body is missing");
+  }
+
+  const fullPath = filePath(relativePath);
+  const storageInstance = storage || await getClient(env);
+  const segments = fullPath.split("/").filter(Boolean);
+  const fileName = segments.at(-1);
+  const folderPath = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
+  const folder = folderPath ? await getOrCreateFolder(storageInstance, folderPath) : storageInstance.root;
+  const fileSizeMB = fileSize / 1024 / 1024;
+  const { uploadStream, timeoutMs } = makeUploadStream(folder, fileName, fileSize, fileSizeMB);
+  void uploadStream.complete.catch(() => {});
+  const reader = readable.getReader();
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > fileSize || total > MAX_UPLOAD_BYTES) {
+        throw new Error("Upload body exceeds its declared size");
+      }
+      const canContinueWriting = uploadStream.write(Buffer.from(value));
+      if (!canContinueWriting) {
+        await new Promise((resolve, reject) => {
+          uploadStream.once("drain", resolve);
+          uploadStream.once("error", reject);
+        });
+      }
+    }
+    if (total !== fileSize) {
+      throw new Error("Upload body does not match its declared size");
+    }
+    uploadStream.end();
+    const file = await waitUploadComplete(uploadStream, timeoutMs);
+    return {
+      name: file.name,
+      size: file.size,
+      nodeId: file.nodeId,
+      downloadId: file.downloadId,
+    };
+  } catch (error) {
+    try { await reader.cancel(); } catch { /* client may already be gone */ }
+    try { uploadStream.destroy(); } catch { /* stream may already be closed */ }
+    logError("mega.files.upload_stream_failed", { bytes: total, error: errMsg(error) });
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch { /* reader can already be released */ }
+  }
+}
+
+async function writeFile(env, relativePath, content = null, url = null, fileData = null, declaredSize = null) {
   const fullPath = filePath(relativePath);
   const storage = await getClient(env);
 
@@ -300,7 +388,7 @@ async function writeFile(env, relativePath, content = null, url = null, fileData
 
   // If URL is provided, use streaming upload from URL
   if (url) {
-    return await uploadFromURL(env, relativePath, url, storage);
+    return await uploadFromURL(env, relativePath, url, storage, declaredSize);
   }
 
   // Otherwise, use traditional content upload
@@ -407,14 +495,14 @@ export async function FilesFunction(env, path, method, body) {
           return await writeFile(env, relativePath, null, null, fileData);
         } else {
           // Legacy JSON upload
-          const { relativePath, content, url } = body;
+          const { relativePath, content, url, size } = body;
           if (!relativePath) {
             throw new Error("relativePath is required");
           }
           if (!content && !url) {
             throw new Error("content or url is required");
           }
-          return await writeFile(env, relativePath, content, url);
+          return await writeFile(env, relativePath, content, url, null, size);
         }
       }
       if (path === "folder") {
