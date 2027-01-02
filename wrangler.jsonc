@@ -9,6 +9,10 @@
   "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
+  // Shared HMAC secret must be provisioned out of band in this Worker and
+  // security-client-worker before requests carrying a client IP are allowed.
+  "services": [{ "binding": "SECURITY_CLIENT", "service": "security-client-worker" }],
+
   // MEGA credentials are NOT declared here: set MEGA_EMAIL and
   // MEGA_PASSWORD directly on this worker (wrangler secret put, dashboard,
   // or a secrets_store_secrets binding injected by update-client-account).

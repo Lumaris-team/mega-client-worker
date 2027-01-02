@@ -40,3 +40,24 @@ test('read rejects invalid and traversal paths with 400 before touching MEGA',as
     assert.deepEqual(await res.json(),{error:'invalid_path'});
   }
 });
+
+test('MEGA verifies signed IP rules and sends only bounded security signals',async()=>{
+  const {default: worker}=await import('../src/index.ts');
+  const secret='mega-security-test-key', calls=[];
+  const security={fetch:async request=>{
+    const raw=await request.clone().text(), timestamp=request.headers.get('X-Lumaris-Timestamp');
+    const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+    const signature=Uint8Array.from((request.headers.get('X-Lumaris-Signature')||'').match(/../g)||[],value=>parseInt(value,16));
+    assert.equal(await crypto.subtle.verify('HMAC',key,signature,new TextEncoder().encode(`${timestamp}.${raw}`)),true);
+    calls.push(JSON.parse(raw));
+    return request.url.endsWith('/ip-check')?Response.json({blocked:true}):Response.json({accepted:true});
+  }};
+  const blocked=await worker.fetch(new Request('https://mega.internal/list/files',{headers:{'X-Lumaris-Client-IP':'192.0.2.7'}}),{
+    SECURITY_CLIENT:security,SECURITY_SERVICE_SECRET:secret,
+  });
+  assert.equal(blocked.status,403);
+  assert.deepEqual(calls,[{ip:'192.0.2.7'}]);
+
+  const noSecret=await worker.fetch(new Request('https://mega.internal/list/files',{headers:{'X-Lumaris-Client-IP':'192.0.2.7'}}),{SECURITY_CLIENT:security});
+  assert.equal(noSecret.status,503);
+});

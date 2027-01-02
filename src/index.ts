@@ -36,13 +36,64 @@ import { logInfo, logError, errMsg } from "./log.js";
 // update-client-account neither injects nor looks them up.
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
+const securityHex = bytes => [...new Uint8Array(bytes)].map(value => value.toString(16).padStart(2, "0")).join("");
+const downloadWindows = new Map();
+async function securityRequest(env, path, payload) {
+  const secret = env.SECURITY_SERVICE_SECRET;
+  if (typeof secret !== "string" || !secret || !env.SECURITY_CLIENT?.fetch) throw new Error("security_unavailable");
+  const body = JSON.stringify(payload), timestamp = String(Date.now());
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = securityHex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestamp}.${body}`)));
+  return env.SECURITY_CLIENT.fetch(new Request(`https://security-client-worker${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Lumaris-Timestamp": timestamp, "X-Lumaris-Signature": signature }, body,
+  }));
+}
+async function emitSecurityEvent(env, signal, ip) {
+  if (!ip) return;
+  try { await securityRequest(env, "/internal/security/events", { signal, ip }); } catch { /* telemetry is best effort */ }
+}
+function isAuthFailure(error) {
+  const message = String(error?.message || "").toLowerCase();
+  return message === "missing mega_email or mega_password" || message.includes("mega login timed out") || message.includes("storage root not available after login");
+}
+function isMegaRateLimit(error) {
+  const message = String(error?.message || "").toLowerCase();
+  return message.includes("rate limit") || message.includes("too many requests") || message.includes("bandwidth") || message.includes("-7");
+}
+function noteDownloadBurst(ip) {
+  if (!ip) return false;
+  const now = Date.now(), previous = downloadWindows.get(ip);
+  const next = !previous || now - previous.startedAt > 60_000
+    ? { startedAt: now, count: 1, reported: false }
+    : { ...previous, count: previous.count + 1 };
+  if (downloadWindows.size > 1000) {
+    for (const [key, value] of downloadWindows) if (now - value.startedAt > 60_000) downloadWindows.delete(key);
+    if (downloadWindows.size > 1000) downloadWindows.delete(downloadWindows.keys().next().value);
+  }
+  downloadWindows.set(ip, next);
+  if (next.count >= 20 && !next.reported) { next.reported = true; return true; }
+  return false;
+}
 
 async function handle(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/+/, "");
     const method = request.method;
+    const clientIp = request.headers.get("X-Lumaris-Client-IP") || "";
 
     try {
+      if (clientIp) {
+        let checked;
+        try { checked = await securityRequest(env, "/internal/security/ip-check", { ip: clientIp }); }
+        catch { return Response.json({ error: "security_unavailable" }, { status: 503, headers: JSON_HEADERS }); }
+        if (!checked.ok) return Response.json({ error: "security_unavailable" }, { status: 503, headers: JSON_HEADERS });
+        const rule = await checked.json().catch(() => null);
+        if (typeof rule?.blocked !== "boolean") return Response.json({ error: "security_unavailable" }, { status: 503, headers: JSON_HEADERS });
+        if (rule.blocked) return Response.json({ error: "network_blocked" }, { status: 403, headers: JSON_HEADERS });
+      }
+      if ((path.startsWith("content/") || path.startsWith("read/")) && noteDownloadBurst(clientIp)) {
+        await emitSecurityEvent(env, "mega_download_burst", clientIp);
+      }
       // Health / connection check
       if (path === "ping" && method === "GET") {
         await getClient(env);
@@ -123,6 +174,8 @@ async function handle(request, env) {
       const status = "success" in result && result.success === false && "error" in result && result.error === "File not found" ? 404 : 200;
       return Response.json(result, { status, headers: JSON_HEADERS });
     } catch (e) {
+      if (isAuthFailure(e)) await emitSecurityEvent(env, "mega_auth_failure", clientIp);
+      if (isMegaRateLimit(e)) await emitSecurityEvent(env, "mega_rate_limit", clientIp);
       if (e instanceof URIError || (e instanceof Error && e.message === "Invalid file path")) {
         return Response.json({ error: "invalid_path" }, { status: 400, headers: JSON_HEADERS });
       }
